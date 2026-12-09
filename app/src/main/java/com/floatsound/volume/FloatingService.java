@@ -11,10 +11,12 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.content.res.Configuration;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
 import android.media.AudioManager;
+import android.media.AudioPlaybackConfiguration;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -48,7 +50,6 @@ public class FloatingService extends Service {
     private static final String CHANNEL_ID = "float_ctl";
     private static final int NOTIF_ID = 1001;
 
-    private static final String KEY_LAST_RING = "last_ring_vol";
     private static final String KEY_DOCK_RIGHT = "dock_right";
 
     private WindowManager wm;
@@ -63,41 +64,84 @@ public class FloatingService extends Service {
     private boolean wantSilent = false;
     private int lastDotY = 400;
 
-    private SeekBar sbRing, sbAlarm, sbCall;
+    private SeekBar sbRing, sbCall;
     private Button btnRing, btnVibrate, btnSilent;
-    private TextView tvMusicVal, tvRingVal, tvAlarmVal, tvCallVal;
+    private TextView tvRingVal, tvCallVal;
     private boolean updatingSliders = false;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private boolean autoHidden = false;
+    private boolean hideOnMedia = true;
+    private boolean screenOn = true;
+    private AudioManager.AudioPlaybackCallback playbackCallback;
 
-    // Hide the dot while video/media audio plays (fullscreen videos stay clean).
-    // Android offers no "fullscreen video" signal to normal apps, so media
-    // playback is used as the trigger. Toggle in the Edit screen.
+    private void updateMediaVisibility() {
+        try {
+            boolean playing = hideOnMedia && audio != null && audio.isMusicActive();
+            if (playing && !expanded && dotView != null) {
+                removeDot();
+                autoHidden = true;
+            } else if (autoHidden && (!playing || expanded)) {
+                autoHidden = false;
+                ensureDot();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    // Fallback polling for API < 26 when hideOnMedia is enabled and screen is on.
     private final Runnable mediaWatch = new Runnable() {
         @Override public void run() {
-            try {
-                boolean playing = false;
-                try {
-                    playing = prefs().getBoolean(KEY_HIDE_MEDIA, true)
-                            && audio != null && audio.isMusicActive();
-                } catch (Exception ignored) {}
-                if (playing && !expanded && dotView != null) {
-                    removeDot();
-                    autoHidden = true;
-                } else if (autoHidden && (!playing || expanded)) {
-                    autoHidden = false;
-                    ensureDot();
-                }
-            } catch (Exception ignored) {}
-            handler.postDelayed(mediaWatch, 2000);
+            updateMediaVisibility();
+            if (Build.VERSION.SDK_INT < 26 && hideOnMedia && screenOn) {
+                handler.postDelayed(mediaWatch, 2000);
+            }
         }
     };
 
+    private void registerMediaWatch() {
+        if (!hideOnMedia || !screenOn) return;
+        if (Build.VERSION.SDK_INT >= 26 && audio != null) {
+            if (playbackCallback == null) {
+                playbackCallback = new AudioManager.AudioPlaybackCallback() {
+                    @Override
+                    public void onPlaybackConfigChanged(java.util.List<AudioPlaybackConfiguration> configs) {
+                        updateMediaVisibility();
+                    }
+                };
+                try {
+                    audio.registerAudioPlaybackCallback(playbackCallback, handler);
+                } catch (Exception ignored) {
+                    playbackCallback = null;
+                }
+            }
+            updateMediaVisibility();
+        } else {
+            handler.removeCallbacks(mediaWatch);
+            handler.post(mediaWatch);
+        }
+    }
+
+    private void unregisterMediaWatch() {
+        handler.removeCallbacks(mediaWatch);
+        if (Build.VERSION.SDK_INT >= 26 && audio != null && playbackCallback != null) {
+            try { audio.unregisterAudioPlaybackCallback(playbackCallback); } catch (Exception ignored) {}
+            playbackCallback = null;
+        }
+    }
+
     private final BroadcastReceiver volReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
-            refreshPanel();
+            String act = intent != null ? intent.getAction() : null;
+            if (Intent.ACTION_SCREEN_OFF.equals(act)) {
+                screenOn = false;
+                unregisterMediaWatch();
+            } else if (Intent.ACTION_SCREEN_ON.equals(act)) {
+                screenOn = true;
+                registerMediaWatch();
+            } else if (expanded) {
+                refreshPanel();
+            }
         }
     };
 
@@ -106,10 +150,13 @@ public class FloatingService extends Service {
         super.onCreate();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         audio = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        hideOnMedia = prefs().getBoolean(KEY_HIDE_MEDIA, true);
         createChannel();
         IntentFilter f = new IntentFilter();
         f.addAction("android.media.VOLUME_CHANGED_ACTION");
         f.addAction(AudioManager.RINGER_MODE_CHANGED_ACTION);
+        f.addAction(Intent.ACTION_SCREEN_OFF);
+        f.addAction(Intent.ACTION_SCREEN_ON);
         try {
             if (Build.VERSION.SDK_INT >= 33) {
                 registerReceiver(volReceiver, f, Context.RECEIVER_NOT_EXPORTED);
@@ -117,7 +164,7 @@ public class FloatingService extends Service {
                 registerReceiver(volReceiver, f);
             }
         } catch (Exception ignored) {}
-        handler.post(mediaWatch);
+        registerMediaWatch();
     }
 
     @Override
@@ -145,15 +192,25 @@ public class FloatingService extends Service {
             return START_STICKY;
         }
         if (ACTION_REBUILD.equals(action)) {
-            // Re-read size prefs and rebuild the dot (e.g. after using the Edit screen).
+            // Re-read size/media prefs and rebuild the dot (e.g. after using the Edit screen).
             if (!prefs().getBoolean(MainActivity.KEY_ENABLED, false)) {
                 stopSelf();
                 return START_NOT_STICKY;
             }
+            hideOnMedia = prefs().getBoolean(KEY_HIDE_MEDIA, true);
             startAsForeground();
             if (!expanded) {
                 removeDot();
                 ensureDot();
+            }
+            if (hideOnMedia) {
+                registerMediaWatch();
+            } else {
+                unregisterMediaWatch();
+                if (autoHidden) {
+                    autoHidden = false;
+                    ensureDot();
+                }
             }
             return START_STICKY;
         }
@@ -164,8 +221,22 @@ public class FloatingService extends Service {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (expanded) {
+            collapse();
+        }
+        if (dotView != null && dotParams != null) {
+            dotParams.x = dockRight ? Math.max(0, screenW() - dotParams.width) : 0;
+            dotParams.y = Math.max(0, Math.min(dotParams.y, screenH() - dp(120)));
+            try { wm.updateViewLayout(dotView, dotParams); } catch (Exception ignored) {}
+        }
+    }
+
+    @Override
     public void onDestroy() {
         try { unregisterReceiver(volReceiver); } catch (Exception ignored) {}
+        unregisterMediaWatch();
         handler.removeCallbacksAndMessages(null);
         removeDot();
         removeExpanded();
@@ -310,15 +381,7 @@ public class FloatingService extends Service {
     }
 
     private int currentMode() {
-        try {
-            int rm = audio.getRingerMode();
-            if (rm == AudioManager.RINGER_MODE_SILENT) return 2;
-            if (rm == AudioManager.RINGER_MODE_VIBRATE) return 1;
-            if (audio.isStreamMute(AudioManager.STREAM_RING)) return 2;
-            return 0;
-        } catch (Exception e) {
-            return 0;
-        }
+        return SoundModeHelper.currentMode(audio);
     }
 
     private void buzz(long ms) {
@@ -334,12 +397,7 @@ public class FloatingService extends Service {
     }
 
     private void askForDnd() {
-        Toast.makeText(this, "Allow Notification Policy Access to change Silent mode", Toast.LENGTH_LONG).show();
-        try {
-            Intent i = new Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS);
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-        } catch (Exception ignored) {}
+        SoundModeHelper.askForDnd(this);
     }
 
     private void setMode(int mode) {
@@ -531,7 +589,7 @@ public class FloatingService extends Service {
         if (expandRoot != null) {
             try { wm.removeView(expandRoot); } catch (Exception ignored) {}
             expandRoot = null;
-            sbRing = sbAlarm = sbCall = null;
+            sbRing = sbCall = null;
             btnRing = btnVibrate = btnSilent = null;
         }
     }
@@ -717,6 +775,9 @@ public class FloatingService extends Service {
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
                 if (fromUser && !updatingSliders) {
+                    if (stream == AudioManager.STREAM_RING && progress > 0) {
+                        wantSilent = false;
+                    }
                     try { audio.setStreamVolume(stream, progress, 0); } catch (Exception ignored) {}
                     handler.post(new Runnable() { @Override public void run() { refreshPanel(); } });
                 }
@@ -733,8 +794,7 @@ public class FloatingService extends Service {
         col.addView(val, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        if (stream == AudioManager.STREAM_MUSIC) tvMusicVal = val;
-        else if (stream == AudioManager.STREAM_RING) tvRingVal = val;
+        if (stream == AudioManager.STREAM_RING) tvRingVal = val;
         else tvCallVal = val;
         return sb;
     }

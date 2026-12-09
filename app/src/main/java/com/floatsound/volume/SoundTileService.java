@@ -40,19 +40,11 @@ public class SoundTileService extends TileService {
         }
     }
 
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
     /** 0=ring, 1=vibrate, 2=silent (native ringer modes; muted ring also reads as silent) */
     private int currentMode() {
-        try {
-            AudioManager a = audio();
-            if (a == null) return 0;
-            int rm = a.getRingerMode();
-            if (rm == AudioManager.RINGER_MODE_SILENT) return 2;
-            if (rm == AudioManager.RINGER_MODE_VIBRATE) return 1;
-            if (a.isStreamMute(AudioManager.STREAM_RING)) return 2;
-            return 0;
-        } catch (Exception e) {
-            return 0;
-        }
+        return SoundModeHelper.currentMode(audio());
     }
 
     private void setRing() {
@@ -71,32 +63,9 @@ public class SoundTileService extends TileService {
     }
 
     private void setSilentNoDnd() {
-        try {
-            AudioManager a = audio();
-            if (a == null) return;
-            // Silent = mute the ring stream only: calls stay quiet,
-            // media keeps playing. DND is separate and never touched.
-            try { a.setRingerMode(AudioManager.RINGER_MODE_NORMAL); }
-            catch (SecurityException se) {
-                Toast.makeText(this, "Allow DND access in the Floating Sound app", Toast.LENGTH_LONG).show();
-            } catch (Exception ignored) {}
-            try { a.adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_MUTE, 0); } catch (Exception ignored) {}
-            final AudioManager am = a;
-            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override public void run() {
-                    try {
-                        if (am.getRingerMode() == AudioManager.RINGER_MODE_VIBRATE) {
-                            am.setRingerMode(AudioManager.RINGER_MODE_NORMAL);
-                        }
-                        if (!am.isStreamMute(AudioManager.STREAM_RING)) {
-                            am.adjustStreamVolume(AudioManager.STREAM_RING, AudioManager.ADJUST_MUTE, 0);
-                        }
-                    } catch (Exception ignored) {}
-                    updateTile();
-                }
-            }, 350);
-            Toast.makeText(this, "Silent · calls muted", Toast.LENGTH_SHORT).show();
-        } catch (Exception ignored) {}
+        SoundModeHelper.setSilentNoDnd(this, audio(), handler, new Runnable() {
+            @Override public void run() { updateTile(); }
+        });
     }
 
     private void cycleMode() {
